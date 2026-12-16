@@ -47,7 +47,9 @@ class AggregatedValuesInstaller(ExtensionInstaller):
             'files': [('bin/user', ['bin/user/AggregatedValues.py'])]
         }
 
-        install_dict['prep_services'] = 'user.AggregatedValues.AggregatedValuesService'
+        # Run after StdArchive has saved the record, so the aggregates include it. In
+        # prep_services they ran before the record was in the database and lagged by one record.
+        install_dict['archive_services'] = 'user.AggregatedValues.AggregatedValuesService'
 
         super().__init__(install_dict)
 
