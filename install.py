@@ -14,11 +14,12 @@ from io import StringIO
 import configobj
 import os
 import stat
+import weeutil.weeutil
 import weewx
 
 from weecfg.extension import ExtensionInstaller
 
-VERSION = "1.1.11"
+VERSION = "1.1.12"
 
 def fatal_error(error_str):
     """ Print an error and abort the install. """
@@ -108,6 +109,19 @@ class AggregatedValuesInstaller(ExtensionInstaller):
 
         if service_dict.get("cache_dir") != cache_dir:
             service_dict["cache_dir"] = cache_dir
+
+        # Earlier versions installed the service in prep_services. weectl adds it to
+        # archive_services but doesn't remove it from other groups, so take it out of them,
+        # otherwise an update leaves it loaded twice.
+        service = "user.AggregatedValues.AggregatedValuesService"
+        services_dict = engine.config_dict.get("Engine", {}).get("Services", {})
+        for service_group in weewx.all_service_groups:
+            if service_group == "archive_services" or service_group not in services_dict:
+                continue
+            svc_list = weeutil.weeutil.option_as_list(services_dict[service_group])
+            if service in svc_list:
+                services_dict[service_group] = [svc for svc in svc_list if svc != service]
+                engine.printer.out(f"Removed service {service} from {service_group}.", level=3)
 
         if engine.dry_run:
             engine.printer.out(engine.config_dict)
