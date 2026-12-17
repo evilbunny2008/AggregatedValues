@@ -19,7 +19,7 @@ import weewx
 
 from weecfg.extension import ExtensionInstaller
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 
 def fatal_error(error_str):
     """ Print an error and abort the install. """

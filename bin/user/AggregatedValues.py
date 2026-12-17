@@ -34,7 +34,7 @@ RUNNING_PERIODS = ["day", "month", "year", "alltime"]
 VALID_PERIODS = ["hour", "day", "yesterday", "week", "month", "last_month", "year", "last_year", "last3hours",
                  "last24hours", "last7days", "last31days", "last366days", "since", "alltime"]
 
-# Almanac values added to the archive record when [AggregatedValues] almanac = true. Each is named
+# Almanac values added to the archive record, eg for the Inigo extension. Each is named
 # after the almanac tag it comes from, eg $almanac.sun.rise is almanac_sun_rise, and maps to
 # (body, attribute, unit group). A body of None is an attribute of the almanac itself.
 
@@ -57,6 +57,9 @@ ALMANAC_CACHED_FIELDS = {
 # Values that change through the day, so they are calculated for every record
 ALMANAC_RECORD_FIELDS = {
     "almanac_moon_phase": (None, "moon_phase", None),
+    # The phase as a number, 0 new moon to 7 waning crescent, so reports and apps can show the
+    # phase in their own language, eg with $almanac.moon_phases from a skin's language file
+    "almanac_moon_index": (None, "moon_index", "group_count"),
     "almanac_moon_fullness": (None, "moon_fullness", "group_percent"),
 }
 
@@ -288,11 +291,10 @@ class TimeSpanProvider:
 
 class AlmanacProvider:
     """ Calculate almanac values, eg sunrise and moon phase, for the archive record. """
-    def __init__(self, logger, stn_info, moon_phases=None):
+    def __init__(self, logger, stn_info):
         self.logger = logger
         # The same moon phase names reports use by default, eg "First quarter"
-        if moon_phases is None:
-            moon_phases = weewx.defaults.defaults.get("Almanac", {}).get("moon_phases")
+        moon_phases = weewx.defaults.defaults.get("Almanac", {}).get("moon_phases")
         self.moon_phases = weeutil.weeutil.option_as_list(moon_phases) if moon_phases else None
         self.latitude = stn_info.latitude_f
         self.longitude = stn_info.longitude_f
@@ -363,7 +365,7 @@ class AlmanacProvider:
                     value = value.raw
                 # Skyfield returns numpy numbers, store plain ones
                 if value is not None and not isinstance(value, str):
-                    value = int(value) if attribute == "moon_fullness" else float(value)
+                    value = int(value) if attribute in ("moon_fullness", "moon_index") else float(value)
                 values[field] = value
             except Exception as exception:
                 self.logger.logerr(f"Almanac value '{field}' ({body + '.' if body else ''}{attribute}) failed: {exception}")
@@ -422,11 +424,10 @@ class AggregatedValuesService(StdService):
 
         self.logger.loginf(f"Configured fields: {', '.join(self.fields)}")
 
-        # Almanac values, eg sunrise and moon phase, so reports and other extensions don't need to calculate them
-        self.almanac = None
-        if to_bool(service_dict.get("almanac", False)):
-            self.almanac = AlmanacProvider(self.logger, self.engine.stn_info, service_dict.get("moon_phases"))
-            self.logger.loginf(f"Almanac values enabled: {', '.join([*ALMANAC_CACHED_FIELDS, *ALMANAC_RECORD_FIELDS])}")
+        # Almanac values, eg sunrise and moon phase, so reports and other extensions (eg Inigo) don't
+        # need to calculate them. Always added, they're cheap once cached.
+        self.almanac = AlmanacProvider(self.logger, self.engine.stn_info)
+        self.logger.loginf(f"Almanac values: {', '.join([*ALMANAC_CACHED_FIELDS, *ALMANAC_RECORD_FIELDS])}")
 
         self.check_fields(config_dict)
 
@@ -516,9 +517,9 @@ class AggregatedValuesService(StdService):
 
         find_misplaced(config_dict, [])
 
-        if not self.fields and self.almanac is None:
-            self.logger.logerr("Error! No fields are configured, nothing will be added to the archive record. Fields must be "
-                               "sub-sections of [AggregatedValues] using double brackets, eg [[outTemp_max]]")
+        if not self.fields:
+            self.logger.logerr("Error! No fields are configured, only almanac values will be added to the archive record. "
+                               "Fields must be sub-sections of [AggregatedValues] using double brackets, eg [[outTemp_max]]")
         elif not self.time_periods and all(field_dict["period"] in ("day", "since") for field_dict in self.fields.values()):
             self.logger.logerr("Error! All time periods (day, yesterday, month, last_month, year, last_year, alltime) are "
                                "set to false, nothing will be added to the archive record")
@@ -712,12 +713,11 @@ class AggregatedValuesService(StdService):
         self.storage.day = day
         self.storage.since_day = since_day
 
-        if self.almanac is not None:
-            try:
-                new_values.append(self.almanac.get_values(record))
-            except Exception as exception:
-                tb = "".join(traceback.format_exception(type(exception), exception, exception.__traceback__, chain=False))
-                self.logger.logerr(f"Almanac values failed: {exception}\n{tb}")
+        try:
+            new_values.append(self.almanac.get_values(record))
+        except Exception as exception:
+            tb = "".join(traceback.format_exception(type(exception), exception, exception.__traceback__, chain=False))
+            self.logger.logerr(f"Almanac values failed: {exception}\n{tb}")
 
         for records in new_values:
             for key in records.keys():
