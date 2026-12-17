@@ -8,7 +8,6 @@ Generate aggregated values for other extensions
 """
 
 import configobj
-import copy
 import logging
 import os
 import pickle
@@ -16,6 +15,8 @@ import traceback
 import weecfg
 import weeutil
 import weewx
+import weewx.almanac
+import weewx.defaults
 
 from datetime import date, datetime, time, timedelta
 from weeutil.weeutil import to_bool, to_float, to_int, TimeSpan
@@ -32,6 +33,35 @@ RUNNING_PERIODS = ["day", "month", "year", "alltime"]
 # Valid values for a field's period, see TimeSpanProvider
 VALID_PERIODS = ["hour", "day", "yesterday", "week", "month", "last_month", "year", "last_year", "last3hours",
                  "last24hours", "last7days", "last31days", "last366days", "since", "alltime"]
+
+# Almanac values added to the archive record when [AggregatedValues] almanac = true. Each is named
+# after the almanac tag it comes from, eg $almanac.sun.rise is almanac_sun_rise, and maps to
+# (body, attribute, unit group). A body of None is an attribute of the almanac itself.
+
+# Values that only change once a day, or when the moon rises or sets or reaches a new or full
+# moon, so they are cached
+ALMANAC_CACHED_FIELDS = {
+    "almanac_sun_rise": ("sun", "rise", "group_time"),
+    "almanac_sun_set": ("sun", "set", "group_time"),
+    "almanac_sun_transit": ("sun", "transit", "group_time"),
+    "almanac_sun_visible": ("sun", "visible", "group_deltatime"),
+    "almanac_sun_visible_change": ("sun", "visible_change", "group_deltatime"),
+    "almanac_moon_rise": ("moon", "rise", "group_time"),
+    "almanac_moon_set": ("moon", "set", "group_time"),
+    "almanac_moon_next_rise": ("moon", "next_rising", "group_time"),
+    "almanac_moon_next_set": ("moon", "next_setting", "group_time"),
+    "almanac_next_full_moon": (None, "next_full_moon", "group_time"),
+    "almanac_next_new_moon": (None, "next_new_moon", "group_time"),
+}
+
+# Values that change through the day, so they are calculated for every record
+ALMANAC_RECORD_FIELDS = {
+    "almanac_moon_phase": (None, "moon_phase", None),
+    "almanac_moon_fullness": (None, "moon_fullness", "group_percent"),
+}
+
+# The cached values are recalculated once the first of these has passed
+ALMANAC_NEXT_FIELDS = ["almanac_moon_next_rise", "almanac_moon_next_set", "almanac_next_full_moon", "almanac_next_new_moon"]
 
 def resolve_obs_group(observation, agg_type):
     """
@@ -256,6 +286,92 @@ class TimeSpanProvider:
 
         return self._since_span(day, day)
 
+class AlmanacProvider:
+    """ Calculate almanac values, eg sunrise and moon phase, for the archive record. """
+    def __init__(self, logger, stn_info, moon_phases=None):
+        self.logger = logger
+        # The same moon phase names reports use by default, eg "First quarter"
+        if moon_phases is None:
+            moon_phases = weewx.defaults.defaults.get("Almanac", {}).get("moon_phases")
+        self.moon_phases = weeutil.weeutil.option_as_list(moon_phases) if moon_phases else None
+        self.latitude = stn_info.latitude_f
+        self.longitude = stn_info.longitude_f
+        self.altitude = weewx.units.convert(stn_info.altitude_vt, "meter")[0]
+
+        # The date the cached values were calculated for, and the values
+        self.day = None
+        self.cached = None
+
+        for field, (_, _, group) in {**ALMANAC_CACHED_FIELDS, **ALMANAC_RECORD_FIELDS}.items():
+            if group is not None and weewx.units.obs_group_dict.get(field) is None:
+                weewx.units.obs_group_dict[field] = group
+
+    def get_values(self, record):
+        """ Returns the almanac values for the record, or nothing if no almanac with rise and set times is available. """
+        timestamp = record["dateTime"]
+
+        # The same temperature and pressure (for refraction) that $almanac in a report uses
+        temperature = 15.0
+        pressure = 1010.0
+        try:
+            if record.get("outTemp") is not None:
+                temperature = weewx.units.convert(weewx.units.as_value_tuple(record, "outTemp"), "degree_C")[0]
+            if record.get("barometer") is not None:
+                pressure = weewx.units.convert(weewx.units.as_value_tuple(record, "barometer"), "mbar")[0]
+        except (KeyError, TypeError, ValueError):
+            pass
+
+        almanac = weewx.almanac.Almanac(timestamp, self.latitude, self.longitude, altitude=self.altitude,
+                                        temperature=temperature, pressure=pressure, moon_phases=self.moon_phases)
+
+        # Without Skyfield (or PyEphem) ready only sunrise, sunset and the moon phase are available,
+        # eg while Skyfield loads after a restart. Leave the values out and try again next record.
+        if not almanac.hasExtras:
+            self.logger.logdbg("No almanac with rise and set times is available yet, skipping almanac values")
+            return {}
+
+        # A report's $almanac uses the calendar date of the record, so a record stamped at
+        # midnight gets the new day's sunrise
+        day = datetime.fromtimestamp(timestamp).date()
+        next_passed = self.cached is not None and \
+            any(self.cached.get(field) is not None and timestamp >= self.cached[field] for field in ALMANAC_NEXT_FIELDS)
+
+        if self.cached is None or self.day != day or next_passed:
+            values, failed = self._calculate(almanac, ALMANAC_CACHED_FIELDS)
+            # Don't cache partial results, so failed values are retried on the next record
+            self.cached = None if failed else values
+            self.day = day
+        else:
+            values = self.cached
+
+        record_values, _ = self._calculate(almanac, ALMANAC_RECORD_FIELDS)
+
+        return {**values, **record_values}
+
+    def _calculate(self, almanac, fields):
+        """ Returns the values of the fields, and whether any failed. """
+        values = {}
+        failed = False
+        for field, (body, attribute, _) in fields.items():
+            try:
+                source = getattr(almanac, body) if body else almanac
+                value = getattr(source, attribute)
+                # Some, eg visible_change, are methods
+                if callable(value):
+                    value = value()
+                if isinstance(value, weewx.units.ValueHelper):
+                    value = value.raw
+                # Skyfield returns numpy numbers, store plain ones
+                if value is not None and not isinstance(value, str):
+                    value = int(value) if attribute == "moon_fullness" else float(value)
+                values[field] = value
+            except Exception as exception:
+                self.logger.logerr(f"Almanac value '{field}' ({body + '.' if body else ''}{attribute}) failed: {exception}")
+                values[field] = None
+                failed = True
+
+        return values, failed
+
 class AggregatedValuesService(StdService):
     """ A service to publish WeeWX loop and/or archive data to MQTT. """
     def __init__(self, engine, config_dict):
@@ -305,6 +421,12 @@ class AggregatedValuesService(StdService):
         self.fields = self.configure_fields(service_dict)
 
         self.logger.loginf(f"Configured fields: {', '.join(self.fields)}")
+
+        # Almanac values, eg sunrise and moon phase, so reports and other extensions don't need to calculate them
+        self.almanac = None
+        if to_bool(service_dict.get("almanac", False)):
+            self.almanac = AlmanacProvider(self.logger, self.engine.stn_info, service_dict.get("moon_phases"))
+            self.logger.loginf(f"Almanac values enabled: {', '.join([*ALMANAC_CACHED_FIELDS, *ALMANAC_RECORD_FIELDS])}")
 
         self.check_fields(config_dict)
 
@@ -394,7 +516,7 @@ class AggregatedValuesService(StdService):
 
         find_misplaced(config_dict, [])
 
-        if not self.fields:
+        if not self.fields and self.almanac is None:
             self.logger.logerr("Error! No fields are configured, nothing will be added to the archive record. Fields must be "
                                "sub-sections of [AggregatedValues] using double brackets, eg [[outTemp_max]]")
         elif not self.time_periods and all(field_dict["period"] in ("day", "since") for field_dict in self.fields.values()):
@@ -455,7 +577,8 @@ class AggregatedValuesService(StdService):
                     #self.logger.logdbg(f"Set '{output_name}' to be in {resolved_group}")
                     weewx.units.obs_group_dict[output_name] = resolved_group
 
-            fields[field] = field_dict
+            # A plain dict, a configobj Section keeps a reference to the whole config
+            fields[field] = dict(field_dict)
 
         return fields
 
@@ -476,7 +599,9 @@ class AggregatedValuesService(StdService):
             time_span = None
 
             try:
-                field_dict = copy.deepcopy(self.fields[field])
+                # Fields are flat, so a shallow copy is enough. A deep copy of a configobj Section
+                # copies the whole config, which took seconds for every archive record.
+                field_dict = dict(self.fields[field])
 
                 period = field_dict["period"]
                 agg = field_dict["aggregation"]
@@ -586,6 +711,13 @@ class AggregatedValuesService(StdService):
 
         self.storage.day = day
         self.storage.since_day = since_day
+
+        if self.almanac is not None:
+            try:
+                new_values.append(self.almanac.get_values(record))
+            except Exception as exception:
+                tb = "".join(traceback.format_exception(type(exception), exception, exception.__traceback__, chain=False))
+                self.logger.logerr(f"Almanac values failed: {exception}\n{tb}")
 
         for records in new_values:
             for key in records.keys():
